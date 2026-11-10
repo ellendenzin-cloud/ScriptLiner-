@@ -7,6 +7,7 @@ from PySide6.QtWidgets import QApplication
 
 from app.window import MainWindow, LOGO_SQUARE_PATH, LOGO_LONG_PATH, PROGRAM_FILES_DIR, BETA_TERMS_PATH
 from app.studio_link import register_app
+from app.tabs import ProjectTabsWindow
 from app.terms_dialog import TermsDialog
 from app.version import APP_VERSION
 from app.theme import load_fonts, enable_dpi_awareness
@@ -96,12 +97,14 @@ if not settings.value("beta_terms_accepted", False, type=bool):
         sys.exit(0)
     settings.setValue("beta_terms_accepted", True)
 
-window = MainWindow()
+# One window with a tab per open project; the tabs open last time come back.
+window = ProjectTabsWindow()
+window.restore_session()
 window.show()
 
 if len(sys.argv) > 1 and Path(sys.argv[1]).exists():
     # Launched with a project path (e.g. from Script Studio Hub) - open it
-    # in place of whatever _restore_last_session already loaded.
-    window._open_project_path(sys.argv[1])
+    # in its own tab (or switch to it if it's already open).
+    window.open_path(sys.argv[1])
 
 sys.exit(app.exec())

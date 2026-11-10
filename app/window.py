@@ -2943,13 +2943,21 @@ SHORTCUT_ACTIONS = [
 
 class MainWindow(QMainWindow):
 
-    def __init__(self):
+    def __init__(self, tab_host=None):
+        """tab_host: the ProjectTabsWindow (app/tabs.py) this window lives
+        in as one project tab, or None when it's a standalone window (the
+        headless export, tests). A tab doesn't restore the last session or
+        check for updates itself - the host does that once for the whole
+        app - and it gets its own autosave file when it's untitled."""
         super().__init__()
+        self.tab_host = tab_host
+        self.autosave_path = DEFAULT_AUTOSAVE_PATH
 
         self.setWindowTitle("ScriptLiner")
         if LOGO_SQUARE_PATH.exists():
             self.setWindowIcon(QIcon(str(LOGO_SQUARE_PATH)))
-        self.resize(1400, 900)
+        if tab_host is None:
+            self.resize(1400, 900)
 
         self.shots = []
         self.shots_by_id = {}
@@ -3040,8 +3048,9 @@ class MainWindow(QMainWindow):
         self._autosave_timer.timeout.connect(self._autosave)
         self._autosave_timer.start(AUTOSAVE_INTERVAL_MS)
 
-        self._restore_last_session()
-        QTimer.singleShot(4000, self._auto_check_for_updates)
+        if tab_host is None:
+            self._restore_last_session()
+            QTimer.singleShot(4000, self._auto_check_for_updates)
 
     def _build_ui(self):
         self.script_view = ScriptTextEdit()
@@ -3471,8 +3480,12 @@ class MainWindow(QMainWindow):
             return
         shutil.rmtree(download_dir, ignore_errors=True)
         # Save first so nothing is lost - the relaunched app reopens the
-        # last project automatically (see _restore_last_session).
-        self._autosave()
+        # open project(s) automatically (see _restore_last_session and
+        # ProjectTabsWindow.restore_session).
+        if self.tab_host is not None:
+            self.tab_host.save_session()
+        else:
+            self._autosave()
         try:
             updater.launch_swap_and_relaunch(new_app, bundle, work_dir)
         except OSError as exc:
@@ -3688,13 +3701,37 @@ class MainWindow(QMainWindow):
         self.zoom_label.setText(f"{round(self.page_container.zoom_multiplier * 100)}%")
 
     def new_project(self):
+        if self.tab_host is not None:
+            self.tab_host.new_tab()
+            return
+        self._start_blank_project()
+
+    def _start_blank_project(self):
         self._load_script_text("")
         self.current_project_path = None
         self._dirty = False
         self.statusBar().showMessage("Started a new project.", 3000)
 
+    @staticmethod
+    def _is_autosave_path(path) -> bool:
+        """True for the app's own autosave files (never a project the user
+        chose to save): ~/.scriptliner/autosave*.slproj."""
+        if not path:
+            return False
+        try:
+            p = Path(path).resolve()
+            return p.parent == DEFAULT_AUTOSAVE_PATH.resolve().parent and p.name.startswith("autosave")
+        except OSError:
+            return False
+
+    def has_user_path(self) -> bool:
+        """The project has been saved somewhere the user chose."""
+        return bool(self.current_project_path) and not self._is_autosave_path(self.current_project_path)
+
     def save_project(self):
-        if self.current_project_path is None:
+        # A project that has only ever been autosaved is still untitled -
+        # Save has to ask where, not quietly overwrite the autosave file.
+        if not self.has_user_path():
             self.save_project_as()
             return
         self._write_project(self.current_project_path)
@@ -3731,6 +3768,9 @@ class MainWindow(QMainWindow):
             self, "Open Project", self._default_dialog_dir(), PROJECT_FILE_FILTER
         )
         if not path:
+            return
+        if self.tab_host is not None:
+            self.tab_host.open_path(path)
             return
         if self._open_project_path(path):
             self.statusBar().showMessage(f"Opened project {path}", 3000)
@@ -3804,7 +3844,7 @@ class MainWindow(QMainWindow):
         QSettings("ScriptLiner", "ScriptLiner").setValue("last_project_path", str(path))
         # The autosave fallback path isn't a project the user chose to save -
         # don't surface it in Script Studio Hub's Save Files list.
-        if Path(path).resolve() == DEFAULT_AUTOSAVE_PATH.resolve():
+        if self._is_autosave_path(path):
             return
         try:
             from app.studio_link import report_recent_file
@@ -3816,9 +3856,13 @@ class MainWindow(QMainWindow):
     def _restore_last_session(self):
         settings = QSettings("ScriptLiner", "ScriptLiner")
         geometry = settings.value("window_geometry")
-        if geometry is not None:
+        if geometry is not None and self.tab_host is None:
             self.restoreGeometry(geometry)
+        self._restore_last_content()
 
+    def _restore_last_content(self):
+        """Reopens the last project (or the guide when there isn't one)."""
+        settings = QSettings("ScriptLiner", "ScriptLiner")
         last_path = settings.value("last_project_path")
         if last_path and Path(last_path).exists():
             if self._open_project_path(last_path):
@@ -3849,7 +3893,7 @@ class MainWindow(QMainWindow):
     def _autosave(self):
         if not self._dirty:
             return
-        path = self.current_project_path or str(DEFAULT_AUTOSAVE_PATH)
+        path = self.current_project_path or str(self.autosave_path)
         try:
             Path(path).parent.mkdir(parents=True, exist_ok=True)
             save_project(self, path)
@@ -3864,8 +3908,28 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event):
         if self._dirty:
             self._autosave()
-        QSettings("ScriptLiner", "ScriptLiner").setValue("window_geometry", self.saveGeometry())
+        if self.tab_host is None:
+            QSettings("ScriptLiner", "ScriptLiner").setValue("window_geometry", self.saveGeometry())
         super().closeEvent(event)
+
+    def sync_with_app_settings(self):
+        """Brings this tab in line with preferences changed from another
+        tab (Dark Mode and keyboard shortcuts are app-wide, but each tab
+        applied them to itself only). Called when its tab is shown."""
+        settings = QSettings("ScriptLiner", "ScriptLiner")
+        theme_name = settings.value("theme", "light")
+        if theme_name in ("light", "dark_ui", "dark_full") and theme_name != self.theme:
+            self.theme = theme_name
+            self._apply_theme()
+        for action_id, obj in self._shortcut_objects.items():
+            sequence = self._load_shortcut(action_id)
+            if isinstance(obj, QShortcut):
+                obj.setKey(sequence)
+            else:
+                obj.setShortcut(sequence)
+            button = self._button_shortcuts.get(action_id)
+            if button is not None and hasattr(button, "update_shortcut_hint"):
+                button.update_shortcut_hint(sequence.toString())
 
     SCRIPT_FILE_FILTER = "Screenplay Files (*.fountain *.txt *.fdx *.fadein *.xml *.rtf *.celtx);;All Files (*)"
     DOCUMENT_FILE_FILTER = "Documents (*.docx *.pdf *.txt);;All Files (*)"

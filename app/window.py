@@ -1092,15 +1092,36 @@ class _MarkLayer:
             color.setAlpha(255)
         self.labels.append([owner, x, baseline, text, color, boxed, note])
 
-    def flush(self, painter, backdrop):
+    MIN_LABEL_SCALE = 0.7  # long numbers shrink to fit between lines, but never below this
+    MAX_LABEL_ROWS = 3     # ...and a number is only ever nudged up this many rows
+
+    def flush(self, painter, backdrop, fit_width=None, min_x=None):
+        """fit_width: the spacing between neighbouring lines - numbers wider
+        than that are shrunk (down to MIN_LABEL_SCALE) so they don't pile
+        into each other. min_x: the left edge numbers must stay inside."""
         if not self.ticks and not self.labels:
             return
-        metrics = painter.fontMetrics()
+        base_metrics = painter.fontMetrics()
+        label_font = QFont(painter.font())
+        if fit_width and self.labels:
+            widest = max(base_metrics.horizontalAdvance(entry[3]) for entry in self.labels)
+            room = fit_width - max(2, base_metrics.height() // 7)
+            factor = max(self.MIN_LABEL_SCALE, min(1.0, room / widest)) if widest > 0 else 1.0
+            if factor < 1.0:
+                if label_font.pointSizeF() > 0:
+                    label_font.setPointSizeF(label_font.pointSizeF() * factor)
+                elif label_font.pixelSize() > 0:
+                    label_font.setPixelSize(max(1, round(label_font.pixelSize() * factor)))
+        painter.save()
+        painter.setFont(label_font)
+        metrics = painter.fontMetrics()  # measured on the painter's own device
+        painter.restore()
+
         pad = max(2, metrics.height() // 7)  # scales with the font (the export is 1200 dpi)
         ascent, descent = metrics.ascent(), metrics.descent()
         height = ascent + descent + 2 * pad
         placed = []
-        layouts = []  # per label: (label_rect, note_layout or None)
+        layouts = [None] * len(self.labels)  # per label: (label_rect, note_layout or None)
 
         def blocker_for(zone, owner):
             hit = next((r for r in placed if r.intersects(zone)), None)
@@ -1108,32 +1129,47 @@ class _MarkLayer:
                 hit = next((t[1] for t in self.ticks if t[0] != owner and t[1].intersects(zone)), None)
             return hit
 
-        for entry in self.labels:
+        # Left to right, so neighbouring numbers settle into a steady
+        # high/low pattern instead of a cascade.
+        for index in sorted(range(len(self.labels)), key=lambda i: self.labels[i][1]):
+            entry = self.labels[index]
             owner, x, baseline, text, note = entry[0], entry[1], float(entry[2]), entry[3], entry[6]
             width = metrics.horizontalAdvance(text)
-            for _ in range(40):
-                rect = QRectF(x - width / 2 - pad, baseline - ascent - pad, width + 2 * pad, height)
-                # +2px each side so side-by-side numbers aren't touching
-                blocker = blocker_for(rect.adjusted(-pad, 0, pad, 0), owner)
-                if blocker is None:
+            if min_x is not None:
+                x = max(x, min_x + width / 2 + pad)
+                entry[1] = x
+            home = baseline
+            # Always leave a little air between a number and its own tick.
+            for t in self.ticks:
+                if t[0] == owner and abs(t[6] - x) < width and -height <= t[1].top() - home < 2 * height:
+                    home = min(home, t[1].top() - pad - descent)
+            chosen = None
+            for row in range(self.MAX_LABEL_ROWS + 1):
+                trial = home - row * height
+                rect = QRectF(x - width / 2 - pad, trial - ascent - pad, width + 2 * pad, height)
+                # a little extra each side so side-by-side numbers aren't touching
+                if blocker_for(rect.adjusted(-pad, 0, pad, 0), owner) is None:
+                    chosen = (trial, rect)
                     break
-                baseline -= max(1.0, rect.bottom() - blocker.top() + 1)
+            if chosen is None:  # nowhere clear within reach: stay by the tick
+                chosen = (home, QRectF(x - width / 2 - pad, home - ascent - pad, width + 2 * pad, height))
+            baseline, rect = chosen
             placed.append(rect)
             entry[2] = baseline
             note_layout = None
             if note is not None:
                 # The note sits above its label, lifted clear of any other
-                # number, tick or note it would otherwise land on.
-                note_bottom = baseline - ascent - pad - 2
-                for _ in range(40):
-                    note_layout = _page_note_layout(painter, note[0], note[1], note_bottom, note[2])
-                    zone = note_layout[2].adjusted(-pad, -pad // 2, pad, pad // 2)
-                    blocker = blocker_for(zone, owner)
-                    if blocker is None:
+                # number, tick or note when there's room nearby.
+                first_bottom = baseline - ascent - pad - 2
+                note_layout = _page_note_layout(painter, note[0], note[1], first_bottom, note[2])
+                for row in range(self.MAX_LABEL_ROWS + 1):
+                    trial_layout = _page_note_layout(painter, note[0], note[1], first_bottom - row * height, note[2])
+                    zone = trial_layout[2].adjusted(-pad, -pad // 2, pad, pad // 2)
+                    if blocker_for(zone, owner) is None:
+                        note_layout = trial_layout
                         break
-                    note_bottom -= max(1.0, zone.bottom() - blocker.top() + 1)
                 placed.append(note_layout[2].adjusted(-pad, -pad // 2, pad, pad // 2))
-            layouts.append((rect, note_layout))
+            layouts[index] = (rect, note_layout)
 
         # 1. Notes - underneath, so they never hide another shot's tick or number.
         for entry, (rect, note_layout) in zip(self.labels, layouts):
@@ -1178,6 +1214,7 @@ class _MarkLayer:
 
         # 4. The numbers.
         painter.save()
+        painter.setFont(label_font)
         for entry in self.labels:
             painter.setPen(entry[4])
             painter.drawText(round(entry[1] - metrics.horizontalAdvance(entry[3]) // 2), round(entry[2]), entry[3])
@@ -2678,7 +2715,7 @@ class ScriptTextEdit(QTextEdit):
 
                     show_lane_handles.append((x, mid, handle_color))
 
-        mark_layer.flush(painter, QColor(PAGE_DARK_BG if self.dark_page else "#ffffff"))
+        mark_layer.flush(painter, QColor(PAGE_DARK_BG if self.dark_page else "#ffffff"), fit_width=self.lane_width)
 
         for handle_x, handle_mid, handle_color in show_lane_handles:
             handle_r = max(7, self.cross_size)
@@ -5526,7 +5563,7 @@ class MainWindow(QMainWindow):
                         mark_layer.add_label(shot.shot_id, x, label_y, shot.shot_id, shot_ink, boxed)
 
             painter.setFont(base_font)
-            mark_layer.flush(painter, QColor(255, 255, 255))
+            mark_layer.flush(painter, QColor(255, 255, 255), fit_width=lane_width, min_x=0)
 
             key_on_this_page = self.key_enabled and (page_index == 0 or self.key_placement == "every_page")
             if key_on_this_page:

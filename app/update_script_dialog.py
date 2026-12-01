@@ -76,6 +76,17 @@ class UpdateScriptDialog(QDialog):
         self.old_text = main_window.clean_script_text()
         self.old_paragraphs = main_window.loaded_paragraphs
         self.old_shot_lanes = dict(main_window.shot_lanes)
+        # The preview panes must lay lines out exactly like the main view -
+        # same line width (so the same number of lanes fit), same lane
+        # count and enabled lanes - or every lane past the default 6 would
+        # wrap around onto the first ones.
+        main_view = main_window.script_view
+        self._lane_settings = {
+            "base_lane_width": main_view.base_lane_width,
+            "lane_count": main_window.lane_count,
+            "active_lanes": set(main_window.active_lanes),
+            "label_every_segment": main_window.label_every_segment,
+        }
         self.new_text = new_text
         self.new_paragraphs = new_paragraphs
 
@@ -168,6 +179,10 @@ class UpdateScriptDialog(QDialog):
         scaled_font = QFont(BASE_FONT_FAMILY)
         scaled_font.setPointSizeF(_points_for_pixels(BASE_FONT_PX * scale))
         view.setFont(scaled_font)
+        view.base_lane_width = self._lane_settings["base_lane_width"]
+        view.lane_count = self._lane_settings["lane_count"]
+        view.active_lanes = self._lane_settings["active_lanes"]
+        view.label_every_segment = self._lane_settings["label_every_segment"]
         view._apply_scale_to_lane_geometry()
 
         doc = view.document()
@@ -301,7 +316,9 @@ class UpdateScriptDialog(QDialog):
         for shot in self.old_shots:
             if shot.shot_id in self._transferred:
                 start, end = self._transferred[shot.shot_id]
-                entries.append((shot, start, end, None))
+                # A shot that carries over keeps the lane it was in - lanes
+                # beyond the default 6 included - instead of being re-packed.
+                entries.append((shot, start, end, self.old_shot_lanes.get(shot.shot_id)))
             elif shot.shot_id in self._manual_placements:
                 p = self._manual_placements[shot.shot_id]
                 entries.append((shot, p["start"], p["end"], p["lane"]))

@@ -1,4 +1,4 @@
-APP_VERSION = "0.24"
+APP_VERSION = "0.25"
 
 # GitHub "owner/name" whose Releases the in-app updater (app/updater.py)
 # checks. Must be readable without a login, since testers' copies carry

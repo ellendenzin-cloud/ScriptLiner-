@@ -78,13 +78,13 @@ class ProjectTabsWindow(QMainWindow):
             tab.autosave_path = DEFAULT_AUTOSAVE_PATH.with_name(f"autosave-{uuid.uuid4().hex[:8]}.slproj")
         tab.menuBar().hide()
         index = self.tabs.addTab(tab, "Untitled")
-        tab._initial_text = tab.script_view.toPlainText()
+        tab._initial_text = tab.clean_script_text()
         return tab, index
 
     def new_tab(self):
         tab, index = self.add_tab()
         tab._start_blank_project()
-        tab._initial_text = tab.script_view.toPlainText()
+        tab._initial_text = tab.clean_script_text()
         self.tabs.setCurrentIndex(index)
         self.refresh_titles()
         self.save_session()
@@ -96,7 +96,7 @@ class ProjectTabsWindow(QMainWindow):
         return (
             not tab.has_user_path()
             and not tab.shots
-            and tab.script_view.toPlainText() == getattr(tab, "_initial_text", None)
+            and tab.clean_script_text() == getattr(tab, "_initial_text", None)
         )
 
     def open_path(self, path):
@@ -156,7 +156,7 @@ class ProjectTabsWindow(QMainWindow):
         if tab is None:
             return
         untitled = not tab.has_user_path()
-        has_content = bool(tab.shots) or tab.script_view.toPlainText() != getattr(tab, "_initial_text", None)
+        has_content = bool(tab.shots) or tab.clean_script_text() != getattr(tab, "_initial_text", None)
         if untitled and tab._dirty and has_content:
             box = QMessageBox(self)
             box.setIcon(QMessageBox.Question)
@@ -280,7 +280,7 @@ class ProjectTabsWindow(QMainWindow):
             # behavior - the last project, or the guide.
             tab, _ = self.add_tab()
             tab._restore_last_content()
-            tab._initial_text = tab.script_view.toPlainText()
+            tab._initial_text = tab.clean_script_text()
         self.tabs.blockSignals(False)
 
         current = settings.value(SESSION_CURRENT_KEY, 0, type=int)

@@ -29,7 +29,7 @@ from PySide6.QtWidgets import (
     QProgressDialog,
 )
 
-from PySide6.QtCore import Qt, QRect, QRectF, QPointF, QTimer, QSettings, QUrl, QEvent
+from PySide6.QtCore import Qt, QPoint, QRect, QRectF, QPointF, QTimer, QSettings, QUrl, QEvent
 from PySide6.QtGui import (
     QTextCursor,
     QTextDocument,
@@ -1029,7 +1029,7 @@ def _draw_page_note(painter, text, x_left, bottom_y, max_width, ink, backdrop=No
     translucent `backdrop` keeps it readable when it crosses other shots'
     lines in the margin. Returns the note's top edge."""
     painter.save()
-    note_font, flags, box = _page_note_layout(painter, text, x_left, bottom_y, max_width)
+    note_font, flags, box, text = _page_note_layout(painter, text, x_left, bottom_y, max_width)
     painter.setFont(note_font)
     if backdrop is not None:
         painter.fillRect(box.adjusted(-2, -1, 2, 1), backdrop)
@@ -1039,10 +1039,12 @@ def _draw_page_note(painter, text, x_left, bottom_y, max_width, ink, backdrop=No
     return box.top()
 
 
-def _page_note_layout(painter, text, x_left, bottom_y, max_width):
-    """(font, text flags, box) for a page note - the box is only as wide as
-    the wrapped text actually is, so its backdrop hides as little of the
-    other shots' lines as possible."""
+def _page_note_layout(painter, text, x_left, bottom_y, max_width, min_top=None):
+    """(font, text flags, box, text) for a page note - the box is only as
+    wide as the wrapped text actually is, so its backdrop hides as little of
+    the other shots' lines as possible. min_top is the top edge of the page:
+    a note too tall to fit between it and bottom_y is cut short with an
+    ellipsis rather than running off the page."""
     base = painter.font()
     note_font = QFont(base)
     point_size = base.pointSizeF()
@@ -1051,10 +1053,24 @@ def _page_note_layout(painter, text, x_left, bottom_y, max_width):
     flags = Qt.TextWordWrap | Qt.AlignLeft | Qt.AlignTop
     painter.save()
     painter.setFont(note_font)
-    bounds = painter.fontMetrics().boundingRect(QRect(0, 0, max(1, int(max_width)), 100000), flags, text)
+    metrics = painter.fontMetrics()
+    rect = QRect(0, 0, max(1, int(max_width)), 100000)
+    bounds = metrics.boundingRect(rect, flags, text)
+    if min_top is not None and bottom_y - bounds.height() < min_top:
+        words = text.split()
+        while len(words) > 1:
+            words.pop()
+            trial = " ".join(words) + "\u2026"
+            bounds = metrics.boundingRect(rect, flags, trial)
+            if bottom_y - bounds.height() >= min_top:
+                text = trial
+                break
+        else:
+            text = (words[0] if words else text)
+            bounds = metrics.boundingRect(rect, flags, text)
     painter.restore()
     width = min(float(max_width), bounds.width() + 2.0)
-    return note_font, flags, QRectF(x_left, bottom_y - bounds.height(), width, bounds.height())
+    return note_font, flags, QRectF(x_left, bottom_y - bounds.height(), width, bounds.height()), text
 
 
 class _MarkLayer:
@@ -1083,8 +1099,9 @@ class _MarkLayer:
         self.ticks.append((owner, rect, draw, QPen(pen), boxed, stub, x, double))
 
     def add_label(self, owner, x, baseline, text, color, boxed, note=None):
-        """note=(text, x_left, max_width, ink, backdrop) is the shot's
-        on-page note, kept above the label wherever the label ends up."""
+        """note=(text, x_left, max_width, ink, backdrop, min_top) is the
+        shot's on-page note, kept above the label wherever it ends up
+        (min_top: the page's top edge)."""
         color = QColor(color)
         if not boxed:
             # Over the script: the line itself is translucent, but its
@@ -1120,6 +1137,15 @@ class _MarkLayer:
         pad = max(2, metrics.height() // 7)  # scales with the font (the export is 1200 dpi)
         ascent, descent = metrics.ascent(), metrics.descent()
         height = ascent + descent + 2 * pad
+
+        # The same shot's number asked for twice at almost the same spot
+        # (a section starting right at a page top, say) is drawn once.
+        kept = []
+        for entry in self.labels:
+            if any(k[0] == entry[0] and abs(k[2] - entry[2]) < 1.5 * height for k in kept):
+                continue
+            kept.append(entry)
+        self.labels = kept
         placed = []
         layouts = [None] * len(self.labels)  # per label: (label_rect, note_layout or None)
 
@@ -1158,30 +1184,25 @@ class _MarkLayer:
             entry[2] = baseline
             note_layout = None
             if note is not None:
-                # The note sits above its label, lifted clear of any other
-                # number, tick or note when there's room nearby.
-                first_bottom = baseline - ascent - pad - 2
-                note_layout = _page_note_layout(painter, note[0], note[1], first_bottom, note[2])
-                for row in range(self.MAX_LABEL_ROWS + 1):
-                    trial_layout = _page_note_layout(painter, note[0], note[1], first_bottom - row * height, note[2])
-                    zone = trial_layout[2].adjusted(-pad, -pad // 2, pad, pad // 2)
-                    if blocker_for(zone, owner) is None:
-                        note_layout = trial_layout
-                        break
-                placed.append(note_layout[2].adjusted(-pad, -pad // 2, pad, pad // 2))
+                # The note sits directly above its own number - never
+                # lifted away from it - and is cut short rather than
+                # running off the top of the page (note[5]).
+                note_layout = _page_note_layout(
+                    painter, note[0], note[1], baseline - ascent - pad - 2, note[2], note[5]
+                )
             layouts[index] = (rect, note_layout)
 
         # 1. Notes - underneath, so they never hide another shot's tick or number.
         for entry, (rect, note_layout) in zip(self.labels, layouts):
             if note_layout is not None:
                 note = entry[6]
-                note_font, flags, box = note_layout
+                note_font, flags, box, note_text = note_layout
                 painter.save()
                 painter.setFont(note_font)
                 if note[4] is not None:
                     painter.fillRect(box.adjusted(-2, -1, 2, 1), note[4])
                 painter.setPen(note[3])
-                painter.drawText(box, flags, note[0])
+                painter.drawText(box, flags, note_text)
                 painter.restore()
 
         # 2. The boxes behind every tick and number.
@@ -2120,6 +2141,7 @@ class ScriptTextEdit(QTextEdit):
         # every existing shot (including the source) fades equally.
         self.editing_shot_id = None
         self._dragging_duplicate_edge = None  # "start" | "end" | "move" | None
+        self._move_anchor = None  # where a whole-line ("move") drag began - see mousePressEvent
         # Needed so mouseMoveEvent fires (for hover cursor feedback over
         # the duplicate preview's handles) even while no button is held.
         # Mouse events over the content area actually arrive on the
@@ -2268,9 +2290,19 @@ class ScriptTextEdit(QTextEdit):
             return "start"
         if abs(pos.y() - bottom) <= tolerance:
             return "end"
-        if abs(pos.y() - (top + bottom) / 2) <= tolerance:
+        # Anywhere else along the line grabs the whole thing: drag it up,
+        # down or side to side from any point, not only the middle handle.
+        if top <= pos.y() <= bottom:
             return "move"
         return None
+
+    def _text_column_x(self):
+        """A viewport x inside the text, used to turn a mouse y into a
+        document position that always lands at the start of a line."""
+        return round(PAGE_MARGIN_LEFT_PX * self.scale) + 2
+
+    def _position_at_y(self, y):
+        return self.cursorForPosition(QPoint(self._text_column_x(), int(y))).position()
 
     def mousePressEvent(self, event):
         if self.position_pick_callback is not None:
@@ -2284,6 +2316,15 @@ class ScriptTextEdit(QTextEdit):
             edge = self._hit_test_duplicate_handle(event.pos())
             if edge is not None:
                 self._dragging_duplicate_edge = edge
+                if edge == "move":
+                    preview = self.duplicate_preview
+                    self._move_anchor = {
+                        "x": event.pos().x(),
+                        "position": self._position_at_y(event.pos().y()),
+                        "start": preview["start"],
+                        "end": preview["end"],
+                        "lane": preview.get("lane", 0),
+                    }
                 self.viewport().setCursor(Qt.ClosedHandCursor if edge == "move" else Qt.SizeVerCursor)
                 return
         if self.show_lanes and not self.auto_sort_shots and event.button() == Qt.LeftButton:
@@ -2299,12 +2340,20 @@ class ScriptTextEdit(QTextEdit):
         if self._dragging_duplicate_edge is not None:
             preview = self.duplicate_preview
             if self._dragging_duplicate_edge == "move":
-                # Side to side only - reassigns which lane the duplicate
-                # will occupy, exactly like Show Lanes' drag-to-reassign.
-                lane = round((event.pos().x() - self.lane_start_x) / self.lane_width)
+                # The whole line follows the mouse: side to side changes the
+                # lane (like Show Lanes' drag-to-reassign), up and down slides
+                # it along the script, keeping its length.
+                anchor = self._move_anchor
+                lane = anchor["lane"] + round((event.pos().x() - anchor["x"]) / self.lane_width)
                 lane = self._snap_to_active_lane(lane)
-                if lane != preview.get("lane"):
+                shift = self._position_at_y(event.pos().y()) - anchor["position"]
+                last = max(0, self.document().characterCount() - 1)
+                length = anchor["end"] - anchor["start"]
+                start = max(0, min(last - length, anchor["start"] + shift))
+                if lane != preview.get("lane") or start != preview["start"]:
                     preview["lane"] = lane
+                    preview["start"] = start
+                    preview["end"] = start + length
                     self.viewport().update()
                 return
             position = self.cursorForPosition(event.pos()).position()
@@ -2333,7 +2382,7 @@ class ScriptTextEdit(QTextEdit):
                 self.viewport().setCursor(Qt.SizeVerCursor)
                 return
             elif edge == "move":
-                self.viewport().setCursor(Qt.OpenHandCursor)
+                self.viewport().setCursor(Qt.SizeAllCursor)
                 return
             else:
                 self.viewport().unsetCursor()
@@ -2549,6 +2598,12 @@ class ScriptTextEdit(QTextEdit):
         # just because that shot happened to be drawn later in the loop.
         show_lane_handles = []  # [(x, mid_y, color), ...]
         mark_layer = _MarkLayer()
+        page_starts_v = [self.page_content_starts[0] - scroll_y] + [cs for _cb, cs in page_cuts]
+
+        def page_top_v(y):
+            """Top edge of the page whose text area contains y."""
+            start = max((cs for cs in page_starts_v if cs <= y + 1), default=page_starts_v[0])
+            return start - PAGE_MARGIN_TOP_PX * self.scale
 
         for shot, lane in shots_with_lanes:
             x = _shot_line_x(
@@ -2589,6 +2644,7 @@ class ScriptTextEdit(QTextEdit):
             # gap or on a break mark - otherwise it isn't obviously "on"
             # this particular line.
             line_spans = []
+            continuation_ys = []  # baselines for this shot's number at the top of each page it continues onto
 
             first_top = None
             last_bottom = None
@@ -2621,6 +2677,8 @@ class ScriptTextEdit(QTextEdit):
                     flip_anchor = content_start + fitted_height
                     _draw_break_zigzag(painter, x, flip_anchor, fitted_cross, flip=True)
                     cursor_y = content_start + fitted_height
+                    # Which shot this is, at the top of every page it runs onto.
+                    continuation_ys.append(content_start - max(4, fitted_cross * 0.8) - 2)
                 if seg_bottom > cursor_y:
                     painter.drawLine(x, cursor_y, x, seg_bottom)
                     if shot.line_style == "double":
@@ -2667,9 +2725,10 @@ class ScriptTextEdit(QTextEdit):
                         note_draw = (
                             note, 3 * self.scale, PAGE_MARGIN_LEFT_PX * self.scale - 6 * self.scale,
                             QColor(line_color), QColor(PAGE_DARK_BG if self.dark_page else "#ffffff"),
+                            page_top_v(first_top),
                         )
                     mark_layer.add_label(shot.shot_id, x, label_y, shot.shot_id, line_color, boxed, note_draw)
-                for label_y in extra_label_ys:
+                for label_y in extra_label_ys + continuation_ys:
                     mark_layer.add_label(shot.shot_id, x, label_y, shot.shot_id, line_color, boxed)
 
                 if self.show_lanes and last_bottom is not None and not shot.overlay:
@@ -2979,6 +3038,9 @@ SHORTCUT_ACTIONS = [
 
 
 class MainWindow(QMainWindow):
+    # Developer override (Cmd/Ctrl+Shift+C > Developer Tools): lets Update
+    # Script accept a script identical to the open one. App-wide, session-only.
+    allow_same_script_update = False
 
     def __init__(self, tab_host=None):
         """tab_host: the ProjectTabsWindow (app/tabs.py) this window lives
@@ -3396,6 +3458,15 @@ class MainWindow(QMainWindow):
             self.auto_update_action.toggled.connect(
                 lambda on: QSettings("ScriptLiner", "ScriptLiner").setValue("updates/auto_check", on)
             )
+
+        # Developer tools - deliberately not in any menu.
+        self._developer_shortcut = QShortcut(QKeySequence("Ctrl+Shift+C"), self)
+        self._developer_shortcut.activated.connect(self.open_developer_tools)
+
+    def open_developer_tools(self):
+        from app.developer_tools import DeveloperToolsDialog
+
+        DeveloperToolsDialog(self).exec()
 
     def _auto_check_for_updates(self):
         """Quiet startup check - only in the packaged Mac app, only if the
@@ -4091,11 +4162,28 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Could not open file", str(exc))
             return
 
+        if not type(self).allow_same_script_update and self._same_script_text(new_text):
+            QMessageBox.warning(
+                self, "Same script",
+                "The script you picked is the same as the one already open, so there is "
+                "nothing to update.\n\nPick the newer revision of the script instead.",
+            )
+            return
+
         from app.update_script_dialog import UpdateScriptDialog
 
         dialog = UpdateScriptDialog(self, new_text, new_paragraphs, self)
         if dialog.exec() == QDialog.Accepted:
             self._apply_script_update(new_text, new_paragraphs, dialog.result_shots())
+
+    @staticmethod
+    def _normalized_script_text(text: str) -> str:
+        """Text for comparing two scripts: ignores differences in line
+        endings, blank lines and trailing/leading spaces."""
+        return "\n".join(line.strip() for line in text.replace("\r\n", "\n").split("\n") if line.strip())
+
+    def _same_script_text(self, new_text: str) -> bool:
+        return self._normalized_script_text(new_text) == self._normalized_script_text(self.clean_script_text())
 
     def _apply_script_update(self, new_text, new_paragraphs, shot_lane_pairs):
         """Replaces the document text with the reviewed new version and
@@ -4121,6 +4209,7 @@ class MainWindow(QMainWindow):
         for shot, lane in shot_lane_pairs:
             self.shots.append(shot)
             self._set_manual_lane(shot.shot_id, lane)
+        self._recompute_lanes()
 
         self._rebuild_shot_list()  # also rebuilds shots_by_id and calls update_highlights()
         self._dirty = True
@@ -5551,13 +5640,21 @@ class MainWindow(QMainWindow):
                 # The label goes last so that changing the pen color for it
                 # (which also resets the pen width to the default cosmetic
                 # hairline) can't thin out a tick or break mark drawn after.
+                # Which shot this is, at the top of every page it runs onto
+                # from the one before.
+                if any(top < content_start - 0.5 and seg_bottom > content_start + 0.5 for top, seg_bottom in segs):
+                    extra_label_ys = extra_label_ys + [content_start - max(4, cross * 0.8) - 2]
+
                 if draw_label or extra_label_ys:
                     if draw_label:
                         label_y = first_top - cross - 4
                         note = (shot.page_note or "").strip()
                         note_draw = None
                         if note:
-                            note_draw = (note, 3 * scale, left_margin_px - 6 * scale, QColor(shot_ink), QColor(255, 255, 255))
+                            note_draw = (
+                                note, 3 * scale, left_margin_px - 6 * scale, QColor(shot_ink),
+                                QColor(255, 255, 255), page_outer_top,
+                            )
                         mark_layer.add_label(shot.shot_id, x, label_y, shot.shot_id, shot_ink, boxed, note_draw)
                     for label_y in extra_label_ys:
                         mark_layer.add_label(shot.shot_id, x, label_y, shot.shot_id, shot_ink, boxed)

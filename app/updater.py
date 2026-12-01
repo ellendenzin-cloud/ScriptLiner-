@@ -32,6 +32,7 @@ from PySide6.QtCore import QThread, Signal
 from app.version import APP_VERSION, UPDATE_REPO
 
 MAC_ASSET_NAME = "ScriptLiner-macOS.zip"
+WINDOWS_ASSET_NAME = "ScriptLiner-Windows.zip"
 _USER_AGENT = "ScriptLiner-Updater"
 
 # Waits for the running app to exit, swaps the bundle in (keeping the old
@@ -125,10 +126,23 @@ def is_newer(remote: str, local: str = APP_VERSION) -> bool:
     return pad(remote_parts) > pad(local_parts)
 
 
-def _release_from_json(data: dict) -> ReleaseInfo:
+def platform_asset_name(platform=None):
+    """The release file built for this computer, or None for a platform
+    ScriptLiner isn't packaged for. A release only counts as an update for
+    this computer if it carries this file."""
+    platform = platform or sys.platform
+    if platform == "darwin":
+        return MAC_ASSET_NAME
+    if platform.startswith("win"):
+        return WINDOWS_ASSET_NAME
+    return None
+
+
+def _release_from_json(data: dict, platform=None) -> ReleaseInfo:
     asset_url, asset_size = None, 0
+    wanted = platform_asset_name(platform)
     for asset in data.get("assets") or []:
-        if asset.get("name") == MAC_ASSET_NAME:
+        if wanted is not None and asset.get("name") == wanted:
             asset_url = asset.get("browser_download_url")
             asset_size = int(asset.get("size") or 0)
     return ReleaseInfo(

@@ -3444,20 +3444,20 @@ class MainWindow(QMainWindow):
         feedback_action = help_menu.addAction("Send Feedback...")
         feedback_action.triggered.connect(self._open_feedback_form)
 
-        # In-app updating is only built for the macOS app (see
-        # app/updater.py); other platforms don't get the menu items.
-        if sys.platform == "darwin":
-            help_menu.addSeparator()
-            update_action = help_menu.addAction("Check for Updates...")
-            update_action.triggered.connect(lambda: self.check_for_updates(manual=True))
-            self.auto_update_action = help_menu.addAction("Check for Updates on Startup")
-            self.auto_update_action.setCheckable(True)
-            self.auto_update_action.setChecked(
-                QSettings("ScriptLiner", "ScriptLiner").value("updates/auto_check", True, type=bool)
-            )
-            self.auto_update_action.toggled.connect(
-                lambda on: QSettings("ScriptLiner", "ScriptLiner").setValue("updates/auto_check", on)
-            )
+        # Update checking works on every platform (see app/updater.py): the
+        # Mac app can also install the update itself, other platforms are
+        # taken to the download.
+        help_menu.addSeparator()
+        update_action = help_menu.addAction("Check for Updates...")
+        update_action.triggered.connect(lambda: self.check_for_updates(manual=True))
+        self.auto_update_action = help_menu.addAction("Check for Updates on Startup")
+        self.auto_update_action.setCheckable(True)
+        self.auto_update_action.setChecked(
+            QSettings("ScriptLiner", "ScriptLiner").value("updates/auto_check", True, type=bool)
+        )
+        self.auto_update_action.toggled.connect(
+            lambda on: QSettings("ScriptLiner", "ScriptLiner").setValue("updates/auto_check", on)
+        )
 
         # Developer tools - deliberately not in any menu.
         self._developer_shortcut = QShortcut(QKeySequence("Ctrl+Shift+C"), self)
@@ -3469,10 +3469,11 @@ class MainWindow(QMainWindow):
         DeveloperToolsDialog(self).exec()
 
     def _auto_check_for_updates(self):
-        """Quiet startup check - only in the packaged Mac app, only if the
-        user hasn't turned it off, and it says nothing unless there's an
-        update (or a failure worth mentioning, which it isn't)."""
-        if updater.current_app_bundle() is None:
+        """Quiet startup check - only in the packaged app (never when run
+        from source), only if the user hasn't turned it off, and it says
+        nothing unless there's an update (or a failure worth mentioning,
+        which it isn't)."""
+        if not getattr(sys, "frozen", False):
             return
         if not QSettings("ScriptLiner", "ScriptLiner").value("updates/auto_check", True, type=bool):
             return
@@ -3506,6 +3507,16 @@ class MainWindow(QMainWindow):
                     self, "You're up to date", f"ScriptLiner {APP_VERSION} is the latest version."
                 )
             return
+        if release.asset_url is None and updater.platform_asset_name() is not None:
+            # A newer version exists, but it hasn't been built for this
+            # computer (e.g. a Mac-only release seen from a PC).
+            if manual:
+                QMessageBox.information(
+                    self, "No update for this computer yet",
+                    f"ScriptLiner {release.version} has been released, but there isn't a build "
+                    f"for this computer yet. You have {APP_VERSION}.",
+                )
+            return
         self._offer_update(release)
 
     def _offer_update(self, release):
@@ -3516,8 +3527,16 @@ class MainWindow(QMainWindow):
         if release.notes:
             box.setDetailedText(release.notes)
         can_install = release.asset_url is not None and updater.current_app_bundle() is not None
+        if not can_install and release.asset_url is not None:
+            box.setInformativeText(
+                "The download opens in your browser. When it finishes, close ScriptLiner "
+                "and open the new version."
+            )
         install_button = box.addButton(
-            "Update Now" if can_install else "Open Download Page", QMessageBox.AcceptRole
+            "Update Now" if can_install else (
+                "Download Update" if release.asset_url is not None else "Open Download Page"
+            ),
+            QMessageBox.AcceptRole,
         )
         box.addButton("Later", QMessageBox.RejectRole)
         box.exec()
@@ -3526,7 +3545,7 @@ class MainWindow(QMainWindow):
         if can_install:
             self._download_and_install_update(release)
         else:
-            QDesktopServices.openUrl(QUrl(release.page_url))
+            QDesktopServices.openUrl(QUrl(release.asset_url or release.page_url))
 
     def _download_and_install_update(self, release):
         bundle = updater.current_app_bundle()

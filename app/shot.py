@@ -9,6 +9,25 @@ class Segment:
 
 
 @dataclass
+class PageImage:
+    """A photo, storyboard or lighting schematic placed on a page and tied
+    to a shot - see page_images.py. Positions are inches on the page."""
+    uid: str
+    data: str                   # base64 of the stored PNG/JPEG
+    aspect: float               # height / width
+    place: str = "script"       # "script" (the lined page) or "notes" (its shot-notes page)
+    page_offset: int = 0        # pages after the one the shot starts on
+    x: float = 5.6
+    y: float = 1.2
+    width: float = 2.0
+    label: str = ""
+    label_below: bool = True
+    border: bool = True
+    border_color: str = ""      # "" = the shot's own color
+    connector: bool = False     # line from the image to where the shot starts (script page only)
+
+
+@dataclass
 class Shot:
     shot_id: str            # e.g. "12A"
     scene_number: str       # e.g. "12"
@@ -31,6 +50,7 @@ class Shot:
     overlay: bool = False       # draw this shot's line over the text instead of in the side margin
     overlay_opacity: int = 40   # percent (10-100); only used while overlay is on
     page_note: str = ""         # free text printed on the page above the shot's start
+    images: List[PageImage] = field(default_factory=list)
 
     def __post_init__(self):
         if not self.segments:

@@ -66,10 +66,31 @@ class ExportSettingsDialog(QDialog):
             "Shots are told apart by tick-mark shape instead of color."
         )
 
-        self.back_notes_check = QCheckBox("Shot notes on the back of each page")
-        self.back_notes_check.setToolTip(
-            "Adds a page after every script page listing that page's shots and their "
-            "notes. Print double-sided and each page's notes sit on its back."
+        self.notes_combo = QComboBox()
+        self.notes_combo.addItem("None", "")
+        self.notes_combo.addItem("Facing each page (back of the previous page)", "facing")
+        self.notes_combo.addItem("Behind each page (back of the same page)", "behind")
+        self.notes_combo.setToolTip(
+            "A table of each page's shots, with take boxes and notes. Print double-sided, "
+            "flipping on the long edge. \"Facing\" puts it opposite its page in an open "
+            "binder."
+        )
+        # Images placed on notes pages only print if the notes pages do.
+        notes_images = any(
+            item.place == "notes"
+            for shot in getattr(parent, "shots", [])
+            for item in shot.images
+        )
+        if notes_images:
+            self.notes_combo.setCurrentIndex(1)
+
+        self.bleed_combo = QComboBox()
+        self.bleed_combo.addItem("None", 0.0)
+        self.bleed_combo.addItem("0.125 in each side", 0.125)
+        self.bleed_combo.addItem("3 mm each side", 3 / 25.4)
+        self.bleed_combo.setToolTip(
+            "Extra paper around the page for a printer that trims to size. "
+            "The page inside the trim is unchanged."
         )
 
         self.header_check = QCheckBox("Add a page header")
@@ -97,7 +118,14 @@ class ExportSettingsDialog(QDialog):
 
         options_layout = QVBoxLayout()
         options_layout.addWidget(self.black_and_white_check)
-        options_layout.addWidget(self.back_notes_check)
+        notes_row = QHBoxLayout()
+        notes_row.addWidget(QLabel("Shot notes pages:"))
+        notes_row.addWidget(self.notes_combo, 1)
+        options_layout.addLayout(notes_row)
+        bleed_row = QHBoxLayout()
+        bleed_row.addWidget(QLabel("Print bleed:"))
+        bleed_row.addWidget(self.bleed_combo, 1)
+        options_layout.addLayout(bleed_row)
         options_layout.addSpacing(10)
         options_layout.addWidget(self.header_check)
         options_layout.addLayout(header_fields_row)
@@ -156,7 +184,9 @@ class ExportSettingsDialog(QDialog):
         self._result_settings = {
             "scene_filter": scene_filter,
             "black_and_white": self.black_and_white_check.isChecked(),
-            "back_notes": self.back_notes_check.isChecked(),
+            "back_notes": bool(self.notes_combo.currentData()),
+            "notes_placement": self.notes_combo.currentData(),
+            "bleed_in": self.bleed_combo.currentData(),
             "header_text": header_text,
         }
         self.accept()

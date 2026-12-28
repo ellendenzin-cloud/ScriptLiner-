@@ -1,9 +1,18 @@
 import json
 from dataclasses import asdict
 
-from app.shot import Shot, Segment
+from app.shot import Shot, Segment, PageImage
 
 PROJECT_VERSION = 1
+
+
+def _shot_to_dict(shot) -> dict:
+    data = asdict(shot)
+    # Left out when empty so a project without pictures still opens in a
+    # version from before there were any.
+    if not data["images"]:
+        del data["images"]
+    return data
 
 
 def project_to_dict(window) -> dict:
@@ -18,7 +27,7 @@ def project_to_dict(window) -> dict:
         # when loaded_paragraphs is None anyway, since plain-text
         # scripts never get spliced - kept for defensive consistency.
         "script_text": window.clean_script_text() if window.loaded_paragraphs is None else None,
-        "shots": [asdict(shot) for shot in window.shots],
+        "shots": [_shot_to_dict(shot) for shot in window.shots],
         "shot_lanes": window.shot_lanes,
         "scene_used_letters": {
             key: sorted(letters) for key, letters in window.scene_used_letters.items()
@@ -56,6 +65,7 @@ def dict_to_shots(data: dict):
         shot_data = dict(shot_data)
         segments = [Segment(**seg) for seg in shot_data.get("segments", [])]
         shot_data["segments"] = segments
+        shot_data["images"] = [PageImage(**image) for image in shot_data.get("images", [])]
         shots.append(Shot(**shot_data))
     return shots
 

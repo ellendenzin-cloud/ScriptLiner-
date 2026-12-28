@@ -27,6 +27,7 @@ class ShotInspectorPanel(QWidget):
     field_changed = Signal(str, object)
     edit_placement_requested = Signal()
     duplicate_requested = Signal()
+    page_layout_requested = Signal()
 
     SHOT_TYPES = [
         "", "Wide", "Medium", "Close-Up", "Extreme Close-Up",
@@ -140,6 +141,14 @@ class ShotInspectorPanel(QWidget):
         self.duplicate_btn.clicked.connect(self.duplicate_requested.emit)
         layout.addWidget(self.duplicate_btn)
 
+        self.images_btn = QPushButton("Photos && Storyboards...")
+        self.images_btn.setToolTip(
+            "Place photos, storyboards or lighting schematics on the page, "
+            "connected to this shot."
+        )
+        self.images_btn.clicked.connect(lambda _=False: self.page_layout_requested.emit())
+        layout.addWidget(self.images_btn)
+
         layout.addStretch()
 
     def set_line_style_labels(self, labels: dict):
@@ -168,6 +177,10 @@ class ShotInspectorPanel(QWidget):
         print(f'[inspector] set_shot called with: {shot.shot_id if shot else None}')
         self._shot = shot
         self._loading = True
+        count = len(shot.images) if shot is not None else 0
+        self.images_btn.setText(
+            f"Photos && Storyboards ({count})..." if count else "Photos && Storyboards..."
+        )
 
         enabled = shot is not None
         for widget in [
@@ -175,7 +188,7 @@ class ShotInspectorPanel(QWidget):
             self.lens_edit, self.camera_movement_edit, self.line_style_combo,
             self.description_edit, self.notes_edit, self.edit_placement_btn,
             self.duplicate_btn, self.overlay_check, self.overlay_opacity_spin,
-            self.page_note_edit,
+            self.page_note_edit, self.images_btn,
         ]:
             widget.setEnabled(enabled)
             widget.setFocusPolicy(Qt.StrongFocus)

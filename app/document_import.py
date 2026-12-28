@@ -11,6 +11,8 @@ The result has the same shape script_import.py returns -
                     (the document equivalent of a scene - shot ids like
                     "2B" come from it)
     "Doc Heading"   any deeper heading
+    "Doc Beat"      one beat of a beat sheet - a table row's title; numbers
+                    shots like a section does when "number by beat" is on
     "Doc Text"      an ordinary paragraph
     "Doc List 1/2/3"  a bullet or numbered item, by nesting level; the
                     marker ("-", "1.") is already part of the text
@@ -28,6 +30,8 @@ import xml.etree.ElementTree as ET
 DOC_TITLE = "Doc Title"
 DOC_SECTION = "Doc Section"
 DOC_HEADING = "Doc Heading"
+DOC_BEAT = "Doc Beat"
+DOC_BEAT_SECTION = "Doc Beat Section"
 DOC_TEXT = "Doc Text"
 DOC_LIST_TYPES = ("Doc List 1", "Doc List 2", "Doc List 3")
 
@@ -312,26 +316,82 @@ def _docx_paragraph(paragraph, styles, list_state):
     return {"kind": "text", "level": 0, "runs": runs, "marker": None}
 
 
+_TABLE_HEADER_WORDS = {
+    "#", "no", "no.", "number", "beat", "beats", "scene", "name", "title", "description",
+    "summary", "action", "page", "pages", "pg", "notes", "time", "location", "character",
+    "characters", "what happens", "shot", "sequence", "act",
+}
+
+
+def _cell_runs(cell):
+    """One list of runs per non-empty paragraph in a table cell."""
+    paragraphs = []
+    for paragraph in cell.iter(_w("p")):
+        runs = _trim_runs(_merge_runs(_paragraph_runs(paragraph)))
+        if runs:
+            paragraphs.append(runs)
+    return paragraphs
+
+
+def _plain_text(paragraphs):
+    return " ".join("".join(r[0] for r in runs) for runs in paragraphs).strip()
+
+
 def _docx_table_blocks(table, styles, list_state):
-    blocks = []
-    separator = _plain_run(" | ")
+    """A table with two or more columns is read as a beat sheet: each row
+    becomes a titled beat followed by its other cells, labelled with the
+    column headings. A one-column table is just paragraphs."""
+    rows = []
     for row in table.iter(_w("tr")):
-        row_runs = []
-        for cell in row.findall(_w("tc")):
-            cell_runs = []
-            for paragraph in cell.iter(_w("p")):
-                runs = _paragraph_runs(paragraph)
-                if runs:
-                    if cell_runs:
-                        cell_runs.append(_plain_run(" "))
-                    cell_runs.extend(runs)
-            if cell_runs:
-                if row_runs:
-                    row_runs.append(separator)
-                row_runs.extend(cell_runs)
-        row_runs = _trim_runs(_merge_runs(row_runs))
-        if row_runs:
-            blocks.append({"kind": "text", "level": 0, "runs": row_runs, "marker": None})
+        cells = [_cell_runs(cell) for cell in row.findall(_w("tc"))]
+        if any(cells):
+            rows.append(cells)
+    if not rows:
+        return []
+
+    def text_block(runs, level=0):
+        return {"kind": "text", "level": level, "runs": runs, "marker": None}
+
+    if max(len(cells) for cells in rows) < 2:
+        return [text_block(runs) for cells in rows for cell in cells for runs in cell]
+
+    header = []
+    first = [_plain_text(cell) for cell in rows[0]]
+    if len(rows) > 1 and any(t.lower().rstrip(":") in _TABLE_HEADER_WORDS for t in first):
+        header = first
+        rows = rows[1:]
+
+    blocks = []
+    for cells in rows:
+        texts = [_plain_text(cell) for cell in cells]
+        filled = [i for i, t in enumerate(texts) if t]
+        if not filled:
+            continue
+        lead = filled[0]
+        title, used, number = texts[lead], {lead}, None
+        match = re.match(r"^(\d{1,3})[.):]?$", title)
+        if match:
+            number = match.group(1)
+            following = filled[1] if len(filled) > 1 else None
+            if following is not None and len(texts[following]) <= 60:
+                title = f"{number}. {texts[following]}"
+                used.add(following)
+            else:
+                label = header[lead] if lead < len(header) and header[lead] != "#" else "Beat"
+                title = f"{label or 'Beat'} {number}"
+        elif len(title) > 60:
+            # The first column is itself the description - no title to use.
+            title, used = f"Beat {len(blocks) + 1}", set()
+        blocks.append({"kind": "beat", "level": 0, "runs": [_plain_run(title)],
+                       "marker": None, "number": number})
+        for index in filled:
+            if index in used:
+                continue
+            label = header[index].rstrip(":") if index < len(header) else ""
+            for position, runs in enumerate(cells[index]):
+                if label and position == 0:
+                    runs = [(f"{label}: ", True, False, False, False)] + runs
+                blocks.append(text_block(runs))
     return blocks
 
 
@@ -615,7 +675,12 @@ def _finalize(blocks):
     paragraphs = []
     for block in blocks:
         kind, runs = block["kind"], list(block["runs"])
-        if kind in ("title", "heading"):
+        number = None
+        if kind == "beat":
+            runs = [(text, True, i, u, s) for text, _b, i, u, s in runs]
+            p_type = DOC_BEAT
+            number = block.get("number")
+        elif kind in ("title", "heading"):
             runs = [(text, True, i, u, s) for text, _b, i, u, s in runs]
             if kind == "title":
                 p_type = DOC_TITLE
@@ -638,8 +703,69 @@ def _finalize(blocks):
         if not text.strip():
             continue
         has_formatting = any(any(r[1:]) for r in runs)
-        paragraphs.append((p_type, text, None, runs if has_formatting else None))
+        paragraphs.append((p_type, text, number, runs if has_formatting else None))
     return paragraphs
+
+
+_NUMBERED_ITEM_RE = re.compile(r"^\(?(\d{1,3})[.)]\s")
+
+
+def _beat_number(paragraph):
+    """(is_a_beat, its own number or None) - a beat sheet's beats are table
+    rows or top-level numbered items."""
+    p_type, text = paragraph[0], paragraph[1]
+    if p_type == DOC_BEAT:
+        return True, paragraph[2]
+    if p_type == DOC_LIST_TYPES[0]:
+        match = _NUMBERED_ITEM_RE.match(text)
+        if match:
+            return True, match.group(1)
+    return False, None
+
+
+def _without_leading_number(text, runs):
+    """Drops a leading "3. " - once beats number the sections, that number
+    is already printed in the margin."""
+    match = _NUMBERED_ITEM_RE.match(text)
+    if not match or not text[match.end():].strip():
+        return text, runs
+    drop = match.end()
+    while text[drop:drop + 1] == " ":
+        drop += 1
+    if runs:
+        trimmed, left = [], drop
+        for run in runs:
+            if left >= len(run[0]):
+                left -= len(run[0])
+                continue
+            trimmed.append((run[0][left:],) + tuple(run[1:]))
+            left = 0
+        runs = trimmed
+    return text[drop:], runs
+
+
+def count_beats(paragraphs) -> int:
+    return sum(1 for p in paragraphs if _beat_number(p)[0])
+
+
+def number_by_beats(paragraphs):
+    """A copy of the paragraphs in which every beat starts its own numbered
+    section (shot "3A" is the first shot of beat 3) and headings no longer
+    do."""
+    result = []
+    count = 0
+    for paragraph in paragraphs:
+        p_type, text, number, runs = paragraph
+        is_beat, own_number = _beat_number(paragraph)
+        if is_beat:
+            count += 1
+            count = int(own_number) if own_number else count
+            p_type, number = DOC_BEAT_SECTION, str(count)
+            text, runs = _without_leading_number(text, runs)
+        elif p_type == DOC_SECTION:
+            p_type = DOC_HEADING
+        result.append((p_type, text, number, runs))
+    return result
 
 
 def import_document(path: str):

@@ -39,7 +39,12 @@ enable_dpi_awareness()
 
 
 def _register_with_studio_hub():
-    root_dir = Path(__file__).resolve().parent
+    # A packaged one-file build's __file__ lives in a temporary unpack
+    # folder that's deleted on exit, so register the exe's own folder.
+    if getattr(sys, "frozen", False):
+        root_dir = Path(sys.executable).resolve().parent
+    else:
+        root_dir = Path(__file__).resolve().parent
     kwargs = dict(
         slug="scriptliner",
         display_name="ScriptLiner",

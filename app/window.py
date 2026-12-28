@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QMenu,
     QFileDialog,
+    QInputDialog,
     QMessageBox,
     QFrame,
     QStyle,
@@ -29,7 +30,7 @@ from PySide6.QtWidgets import (
     QProgressDialog,
 )
 
-from PySide6.QtCore import Qt, QPoint, QRect, QRectF, QPointF, QTimer, QSettings, QUrl, QEvent
+from PySide6.QtCore import Qt, QPoint, QRect, QRectF, QPointF, QSizeF, QMarginsF, QTimer, QSettings, QUrl, QEvent
 from PySide6.QtGui import (
     QTextCursor,
     QTextDocument,
@@ -56,8 +57,12 @@ from app.shot import Shot
 from app.inspector_panel import ShotInspectorPanel
 from app.shortcut_button import make_shortcut_button
 from app.script_import import import_fdx, import_fadein, import_fountain, import_rtf, import_celtx
-from app.document_import import import_document
+from app.document_import import import_document, count_beats, number_by_beats
 from app.project_io import dict_to_shots, save_project, load_project_data
+from app.notes_pages import NotesLayout
+from app.page_images import (
+    PAGE_WIDTH_IN, PAGE_HEIGHT_IN, draw_page_image, page_index_for_y,
+)
 from app.studio_link import ensure_program_files_dir
 from app import theme
 from app import updater
@@ -595,6 +600,8 @@ SCREENPLAY_STYLE_MAP = {
     "Doc Section":   dict(left_in=0.0, right_in=0.0, align=Qt.AlignLeft, case="as_is", space_before_pt=22),
     "Doc Heading":   dict(left_in=0.0, right_in=0.0, align=Qt.AlignLeft, case="as_is", space_before_pt=14),
     "Doc Text":      dict(left_in=0.0, right_in=0.0, align=Qt.AlignLeft, case="as_is", space_before_pt=11),
+    "Doc Beat":      dict(left_in=0.0, right_in=0.0, align=Qt.AlignLeft, case="as_is", space_before_pt=14),
+    "Doc Beat Section": dict(left_in=0.0, right_in=0.0, align=Qt.AlignLeft, case="as_is", space_before_pt=16),
     "Doc List 1":    dict(left_in=0.2, right_in=0.0, align=Qt.AlignLeft, case="as_is", space_before_pt=5, hanging_in=0.3),
     "Doc List 2":    dict(left_in=0.6, right_in=0.0, align=Qt.AlignLeft, case="as_is", space_before_pt=3, hanging_in=0.3),
     "Doc List 3":    dict(left_in=1.0, right_in=0.0, align=Qt.AlignLeft, case="as_is", space_before_pt=3, hanging_in=0.3),
@@ -602,7 +609,7 @@ SCREENPLAY_STYLE_MAP = {
 DEFAULT_SCREENPLAY_STYLE = SCREENPLAY_STYLE_MAP["Action"]
 # Paragraph types that start a new numbered scene (screenplay) or section
 # (imported document) - shot ids like "12A" are numbered off these.
-SECTION_HEADING_TYPES = ("Scene Heading", "Doc Section")
+SECTION_HEADING_TYPES = ("Scene Heading", "Doc Section", "Doc Beat Section")
 
 LANE_START_X = 15
 LANE_WIDTH = 20
@@ -746,7 +753,10 @@ def _absolute_y_for_position(doc, position):
     if layout is not None:
         line = layout.lineForTextPosition(cursor.positionInBlock())
         if line.isValid():
-            return rect.top() + line.y()
+            # The fixed script line height can put a block's first line a
+            # hair ABOVE the block itself, which would count a line at the
+            # top of a page as being on the page before.
+            return rect.top() + max(0.0, line.y())
     return rect.top()
 
 
@@ -795,6 +805,20 @@ def _compute_scene_numbers(doc, loaded_paragraphs):
             results.append((block.position(), str(scene_count)))
         block = block.next()
     return results
+
+
+def _line_end_for_position(doc, position):
+    """(x of the end of the text, line height) for the laid-out line holding
+    a character position, in document coordinates."""
+    cursor = QTextCursor(doc)
+    cursor.setPosition(position)
+    block = cursor.block()
+    rect = doc.documentLayout().blockBoundingRect(block)
+    layout = block.layout()
+    line = layout.lineForTextPosition(cursor.positionInBlock())
+    if not line.isValid():
+        return rect.left(), rect.height()
+    return rect.left() + line.naturalTextRect().right(), line.height()
 
 
 def _scene_numbers_on_page(scene_number_ys, page_top, page_bottom):
@@ -1612,7 +1636,9 @@ _SYNTHETIC_BLOCK_PROPERTY = QTextFormat.UserProperty + 4
 CUE_TYPES = {"Character", "Parenthetical"}
 # Same idea for imported-document headings: a heading is never left
 # alone at the bottom of a page with its first paragraph on the next.
-KEEP_WITH_NEXT_TYPES = CUE_TYPES | {"Doc Title", "Doc Section", "Doc Heading"}
+KEEP_WITH_NEXT_TYPES = CUE_TYPES | {
+    "Doc Title", "Doc Section", "Doc Heading", "Doc Beat", "Doc Beat Section",
+}
 # A split that would leave fewer than this many characters on either
 # side isn't worth it - reject it (fall back to moving the whole
 # paragraph) rather than producing a "(MORE)" after two words.
@@ -2041,31 +2067,6 @@ def _draw_document_in_ink(painter, doc, rect, ink="#000000"):
     context.palette = palette
     context.clip = rect
     doc.documentLayout().draw(painter, context)
-
-
-def _shot_notes_html(shot):
-    """Rich-text block for one shot on a back-of-page notes page: the id
-    in bold, its type/lens/movement on one line, then description,
-    notes, and (greyed, italic) an excerpt of the lines it covers."""
-    from html import escape
-
-    def block(text):
-        return escape(text.strip()).replace("\n", "<br>")
-
-    details = " / ".join(
-        part.strip() for part in (shot.shot_type, shot.lens, shot.camera_movement) if part and part.strip()
-    )
-    parts = [f"<b>{escape(shot.shot_id)}</b>" + (f" &nbsp;&nbsp;{escape(details)}" if details else "")]
-    if shot.description and shot.description.strip():
-        parts.append(block(shot.description))
-    if shot.notes and shot.notes.strip():
-        parts.append("<i>Notes:</i> " + block(shot.notes))
-    excerpt = " ".join((shot.text or "").split())
-    if excerpt:
-        if len(excerpt) > 110:
-            excerpt = excerpt[:107].rstrip() + "..."
-        parts.append(f'<span style="color:#888888"><i>\u201c{escape(excerpt)}\u201d</i></span>')
-    return "<p style='margin:0'>" + "<br>".join(parts) + "</p>"
 
 
 class ScriptTextEdit(QTextEdit):
@@ -2775,6 +2776,7 @@ class ScriptTextEdit(QTextEdit):
                     show_lane_handles.append((x, mid, handle_color))
 
         mark_layer.flush(painter, QColor(PAGE_DARK_BG if self.dark_page else "#ffffff"), fit_width=self.lane_width)
+        self._paint_page_images(painter, shots_with_lanes, page_starts_v)
 
         for handle_x, handle_mid, handle_color in show_lane_handles:
             handle_r = max(7, self.cross_size)
@@ -2844,6 +2846,46 @@ class ScriptTextEdit(QTextEdit):
                 _draw_handle_arrows(painter, x, mid, handle_r, horizontal=True)
 
         painter.end()
+
+    def _paint_page_images(self, painter, shots_with_lanes, page_starts_v):
+        """Photos/storyboards placed on the script page. (Those placed on a
+        shot-notes page only show in Page Layout and the export.)"""
+        ppi = PX_PER_INCH * self.scale
+        scroll_y = self.verticalScrollBar().value()
+        for shot, lane in shots_with_lanes:
+            placed = [item for item in shot.images if item.place == "script"]
+            if not placed:
+                continue
+            start = self.split_map.clean_to_rendered(sorted(shot.all_ranges())[0][0])
+            start_y = self._y_for_position(start)
+            if start_y is None:
+                continue
+            start_page = page_index_for_y(page_starts_v, start_y)
+            for item in placed:
+                page = max(0, min(len(page_starts_v) - 1, start_page + item.page_offset))
+                page_top = page_starts_v[page] - PAGE_MARGIN_TOP_PX * self.scale
+                if page_top > self.viewport().height() or page_top + PAGE_HEIGHT_PX * self.scale < 0:
+                    continue
+                anchors = None
+                if page == start_page:
+                    x = _shot_line_x(
+                        shot, lane, self.lane_start_x, self.lane_width, self.max_lanes,
+                        PAGE_MARGIN_LEFT_PX * self.scale,
+                    )
+                    text_end, line_height = _line_end_for_position(self.document(), start)
+                    anchors = [
+                        (x, start_y - page_top),
+                        (text_end + 0.05 * ppi, start_y + line_height / 2 - page_top),
+                    ]
+                painter.save()
+                painter.translate(0, page_top)
+                painter.setClipRect(QRectF(0, 0, self.viewport().width(), PAGE_HEIGHT_PX * self.scale))
+                draw_page_image(
+                    painter, item, ppi, QColor(shot.color), anchors=anchors,
+                    label_ink=PAGE_DARK_INK if self.dark_page else None,
+                )
+                painter.restore()
+        painter.setOpacity(1.0)
 
     def get_page_breaks(self):
         doc = self.document()
@@ -3191,6 +3233,7 @@ class MainWindow(QMainWindow):
         self.inspector.field_changed.connect(self.on_shot_field_changed)
         self.inspector.edit_placement_requested.connect(self.start_edit_placement)
         self.inspector.duplicate_requested.connect(self._duplicate_selected_shot)
+        self.inspector.page_layout_requested.connect(self.open_page_layout)
 
         self.update_script_btn = QPushButton("Update Script...")
         self.update_script_btn.setObjectName("primaryButton")
@@ -3418,6 +3461,9 @@ class MainWindow(QMainWindow):
         export_action.setShortcut(self._load_shortcut("export_pdf"))
         export_action.triggered.connect(self.export_lined_pdf)
         self._shortcut_objects["export_pdf"] = export_action
+
+        layout_action = file_menu.addAction("Page Layout (Photos && Storyboards)...")
+        layout_action.triggered.connect(lambda _=False: self.open_page_layout())
 
         edit_menu = self.menuBar().addMenu("Edit")
 
@@ -4102,6 +4148,10 @@ class MainWindow(QMainWindow):
         document on an apples-to-apples basis."""
         paragraphs = self._import_paragraphs_from_path(path)
         if paragraphs is not None:
+            # A beat sheet numbered by beat keeps that numbering when its
+            # new revision comes in.
+            if any(p[0] == "Doc Beat Section" for p in (self.loaded_paragraphs or [])):
+                paragraphs = number_by_beats(paragraphs)
             temp_doc = QTextDocument()
             _render_paragraphs_into_document(temp_doc, paragraphs, PX_PER_INCH)
             return temp_doc.toPlainText(), paragraphs
@@ -4162,6 +4212,20 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Could not import document", str(exc))
             return
         QApplication.restoreOverrideCursor()
+        beats = count_beats(paragraphs)
+        if beats >= 2:
+            by_beat = "Each beat (table row or numbered item)"
+            choices = [by_beat, "Headings"]
+            choice, accepted = QInputDialog.getItem(
+                self, "Number Shots By",
+                f"This looks like a beat sheet with {beats} beats.\n\n"
+                "Number shots by (\"3A\" is the first shot of number 3):",
+                choices, 0, False,
+            )
+            if not accepted:
+                return
+            if choice == by_beat:
+                paragraphs = number_by_beats(paragraphs)
         self._load_structured_script(paragraphs)
         self.statusBar().showMessage(f"Imported document {Path(path).name}", 4000)
 
@@ -4814,6 +4878,7 @@ class MainWindow(QMainWindow):
 
                 for seg in shot.segments:
                     existing.add_segment(seg.start_index, seg.end_index)
+                existing.images.extend(shot.images)
 
                 self.shots.remove(shot)
                 self._rebuild_shot_list()
@@ -5234,6 +5299,33 @@ class MainWindow(QMainWindow):
         self.inspector.set_shot(None)
         self.update_highlights()
 
+    def open_page_layout(self):
+        """Places photos/storyboards/schematics on the script and notes
+        pages - see PageLayoutDialog."""
+        if not self.shots:
+            QMessageBox.information(
+                self, "No shots yet",
+                "Images are connected to a shot number, so make a shot first.",
+            )
+            return
+
+        from app.page_layout_dialog import PageLayoutDialog
+
+        selected = self.selected_shot.shot_id if self.selected_shot is not None else None
+        dialog = PageLayoutDialog(self, selected)
+        if dialog.exec() == QDialog.Accepted:
+            self._apply_page_images(dialog.result_images())
+
+    def _apply_page_images(self, images_by_shot):
+        if all(images_by_shot.get(shot.shot_id, []) == shot.images for shot in self.shots):
+            return
+        self._push_undo()
+        for shot in self.shots:
+            shot.images = list(images_by_shot.get(shot.shot_id, []))
+        if self.selected_shot is not None:
+            self.inspector.set_shot(self.selected_shot)
+        self.script_view.viewport().update()
+
     def export_lined_pdf(self):
         from app.export_settings_dialog import ExportSettingsDialog
 
@@ -5285,31 +5377,48 @@ class MainWindow(QMainWindow):
           "Goldenrod - 7/28/26") - purely a label, this never tints the
           page background (that's what actually printing on colored
           paper stock is for).
-        - "back_notes": after every script page, adds a page listing the
-          shots drawn on it (type/lens/movement, description, notes) -
-          meant for double-sided printing, so each page's shot notes sit
-          on the back of that page. Always at least one notes page per
-          script page, padded to an odd count when a page's notes spill
-          onto several, so the NEXT script page still lands on a front."""
+        - "back_notes": adds a shot-notes page (see app/notes_pages.py) for
+          every script page, meant for double-sided printing.
+        - "notes_placement": "behind" (default) prints a page's notes on
+          the back of that same sheet; "facing" prints them on the back of
+          the PREVIOUS sheet, so an open binder shows them opposite the
+          lined page. Facing adds a cover sheet for page 1's notes. Either
+          way the notes are padded to an odd number of sides so every
+          script page lands on a front.
+        - "bleed_in": extra paper on every side, in inches, for a printer
+          that trims (0.125).
+        - "omit_images": leave placed images out (used by the Page Layout
+          dialog, which draws them itself)."""
         export_settings = export_settings or {}
         scene_filter = export_settings.get("scene_filter")
         black_and_white = bool(export_settings.get("black_and_white"))
         header_text = export_settings.get("header_text") or None
         back_notes = bool(export_settings.get("back_notes"))
+        facing_notes = back_notes and export_settings.get("notes_placement") == "facing"
+        bleed_in = max(0.0, float(export_settings.get("bleed_in") or 0.0))
+        omit_images = bool(export_settings.get("omit_images"))
+        sheet_width_in = PAGE_WIDTH_IN + 2 * bleed_in
+        sheet_height_in = PAGE_HEIGHT_IN + 2 * bleed_in
 
         self._recompute_lanes()
 
         printer = QPrinter(QPrinter.HighResolution)
         printer.setOutputFormat(QPrinter.PdfFormat)
         printer.setOutputFileName(path)
-        printer.setPageSize(QPageSize(QPageSize.Letter))
+        if bleed_in:
+            printer.setPageSize(QPageSize(
+                QSizeF(sheet_width_in, sheet_height_in), QPageSize.Inch,
+                "Letter with bleed", QPageSize.ExactMatch,
+            ))
+        else:
+            printer.setPageSize(QPageSize(QPageSize.Letter))
         printer.setFullPage(True)
+        printer.setPageMargins(QMarginsF(0, 0, 0, 0))
 
         painter = QPainter(printer)
         painter.setRenderHint(QPainter.Antialiasing)
 
-        page_width_px = printer.width()
-        px_per_inch = page_width_px / 8.5
+        px_per_inch = printer.width() / sheet_width_in
         scale = px_per_inch / PX_PER_INCH
 
         # Deliberately NOT derived from self.script_view.font(): that font's
@@ -5422,71 +5531,133 @@ class MainWindow(QMainWindow):
             painter.drawText(round(watermark_x), round(watermark_y), watermark_text)
             painter.setFont(base_font)
 
-        def draw_shot_notes_pages(page_number, page_shots):
-            """The back-of-page notes for script page `page_number` (see
-            "back_notes"). Returns how many printed pages it used."""
-            margin = round(1.0 * px_per_inch)
-            text_width = page_width_at_dpi - 2 * margin
-            top_y = round(1.4 * px_per_inch)
-            bottom_y = page_height_at_dpi - round(0.9 * px_per_inch)
-            page_space = bottom_y - top_y
+        # Painter coordinates always have (0, 0) at the trimmed page's
+        # corner; with bleed the paper extends past it on every side.
+        bleed_px = bleed_in * px_per_inch
 
-            def start_page():
+        def start_sheet_side():
+            painter.resetTransform()
+            painter.translate(bleed_px, bleed_px)
+
+        start_sheet_side()
+
+        # What ended up on each side of paper, and where each shot starts -
+        # the Page Layout dialog previews from these.
+        sides = []             # ("script" | "notes" | "cover", page_index)
+        shot_anchors = {}      # shot_id -> (page_index, [(x_in, y_in), ...])
+        first_side = True
+
+        def new_side(kind, index):
+            nonlocal first_side
+            if not first_side:
                 printer.newPage()
+            first_side = False
+            start_sheet_side()
+            sides.append((kind, index))
+
+        def page_bounds(page_index):
+            start = content_starts[page_index]
+            if page_index + 1 < len(content_starts):
+                bottom = content_starts[page_index + 1] - total_gap_at_dpi
+            else:
+                bottom = start + content_height_at_dpi
+            return start, bottom
+
+        page_ranges = {}
+        for shot, _lane in shots_with_lanes:
+            page_ranges[shot.shot_id] = [
+                (
+                    _absolute_y_for_position(doc, split_map.clean_to_rendered(seg_start)),
+                    _absolute_y_for_position(doc, split_map.clean_to_rendered(seg_end)),
+                )
+                for seg_start, seg_end in sorted(shot.all_ranges())
+            ]
+
+        def shots_drawn_on(page_index):
+            start, bottom = page_bounds(page_index)
+            found = []
+            for shot, _lane in shots_with_lanes:
+                for top, seg_bottom in page_ranges[shot.shot_id]:
+                    if max(seg_bottom, top + 2) >= start - 0.5 and top <= bottom + 0.5:
+                        found.append((max(top, start), shot))
+                        break
+            found.sort(key=lambda entry: entry[0])
+            return [shot for _y, shot in found]
+
+        def images_for_page(page_index, place):
+            """[(image, shot), ...] placed on this script or notes page."""
+            found = []
+            if omit_images:
+                return found
+            last = len(content_starts) - 1
+            for shot, _lane in shots_with_lanes:
+                if not shot.images:
+                    continue
+                first_y = page_ranges[shot.shot_id][0][0]
+                shot_page = page_index_for_y(content_starts, first_y)
+                for item in shot.images:
+                    if item.place == place and max(0, min(last, shot_page + item.page_offset)) == page_index:
+                        found.append((item, shot))
+            return found
+
+        def draw_images(page_index, place):
+            entries = images_for_page(page_index, place)
+            if not entries:
+                return
+            painter.save()
+            painter.setClipRect(QRectF(
+                -bleed_px, -bleed_px,
+                page_width_at_dpi + 2 * bleed_px, page_height_at_dpi + 2 * bleed_px,
+            ))
+            for item, shot in entries:
+                anchors = None
+                located = shot_anchors.get(shot.shot_id)
+                if place == "script" and located and located[0] == page_index:
+                    anchors = [(x * px_per_inch, y * px_per_inch) for x, y in located[1]]
+                draw_page_image(
+                    painter, item, px_per_inch, QColor(shot.color),
+                    grayscale=black_and_white, anchors=anchors,
+                )
+            painter.restore()
+
+        def draw_notes_sides(page_index):
+            """The notes table(s) for one script page."""
+            # Three-hole punching is on the left of a sheet's front, which
+            # is the RIGHT of its back - where the notes are printed.
+            left_in, right_in, top_in, bottom_in = 0.75, 1.25, 1.35, 0.8
+            layout = NotesLayout(
+                shots_drawn_on(page_index), px_per_inch,
+                PAGE_WIDTH_IN - left_in - right_in, PAGE_HEIGHT_IN - top_in - bottom_in, scale,
+            )
+            tables = list(range(len(layout.pages)))
+            if len(tables) % 2 == 0:
+                # Facing: the side opposite the script page is the last
+                # one, so the blank goes first. Behind: it goes last.
+                tables = [None] + tables if facing_notes else tables + [None]
+            images_side = tables[-1] if facing_notes else tables[0]
+            for table in tables:
+                new_side("notes", page_index)
+                if table is None:
+                    continue
                 title_font = QFont(base_font)
                 title_font.setBold(True)
                 painter.setFont(title_font)
                 painter.setPen(QColor("#000000"))
-                painter.drawText(margin, round(1.0 * px_per_inch), f"Page {page_number} \u2014 Shot Notes")
+                left = round(left_in * px_per_inch)
+                title = f"Page {page_index + 1} \u2014 Shot Notes"
+                if table > 0:
+                    title += " (continued)"
+                painter.drawText(left, round(1.0 * px_per_inch), title)
                 painter.setFont(base_font)
+                painter.drawText(left, round(1.22 * px_per_inch), "Date: ______________")
+                if layout.pages[table]:
+                    layout.draw(painter, table, left, top_in * px_per_inch)
+                else:
+                    painter.setPen(QColor("#999999"))
+                    painter.drawText(left, round((top_in + 0.2) * px_per_inch), "No shots on this page.")
                 draw_header_and_watermark(False)
-                return top_y
-
-            def entry_document(shot):
-                body_font = QFont(base_font)
-                body_font.setPointSizeF(_points_for_pixels(BASE_FONT_PX * 0.85 * scale))
-                entry_doc = QTextDocument()
-                entry_doc.setDefaultFont(body_font)
-                entry_doc.setDocumentMargin(0)
-                entry_doc.setTextWidth(text_width)
-                entry_doc.setHtml(_shot_notes_html(shot))
-                return entry_doc
-
-            used = 1
-            y = start_page()
-            if not page_shots:
-                painter.setPen(QColor("#999999"))
-                painter.drawText(margin, y + painter.fontMetrics().ascent(), "No shots on this page.")
-                return used
-
-            gap = round(0.18 * px_per_inch)
-            for shot in page_shots:
-                entry_doc = entry_document(shot)
-                height = entry_doc.size().height()
-                if height > bottom_y - y and height <= page_space and y > top_y:
-                    y = start_page()
-                    used += 1
-                offset = 0.0
-                while True:
-                    chunk = min(height - offset, bottom_y - y)
-                    painter.save()
-                    painter.setClipRect(margin, round(y), text_width, round(chunk) + 1)
-                    painter.translate(margin, y - offset)
-                    _draw_document_in_ink(painter, entry_doc, QRectF(0, offset, text_width, chunk))
-                    painter.restore()
-                    painter.setFont(base_font)
-                    offset += chunk
-                    y += chunk
-                    if offset >= height - 0.5:
-                        break
-                    y = start_page()
-                    used += 1
-                y += gap
-
-            if used % 2 == 0:
-                printer.newPage()
-                used += 1
-            return used
+                if table == images_side:
+                    draw_images(page_index, "notes")
 
         key_overflowed_columns = False
         any_page_output = False
@@ -5507,8 +5678,20 @@ class MainWindow(QMainWindow):
                 if not (page_scenes & scene_filter):
                     continue
 
-            if any_page_output:
-                printer.newPage()
+            if facing_notes:
+                if not any_page_output:
+                    # Page 1's notes need a sheet in front of page 1.
+                    new_side("cover", page_index)
+                    painter.setFont(base_font)
+                    painter.setPen(QColor("#999999"))
+                    hint = f"The back of this sheet is the shot notes facing page {page_index + 1}."
+                    hint_width = painter.fontMetrics().horizontalAdvance(hint)
+                    painter.drawText(
+                        round((page_width_at_dpi - hint_width) / 2), round(5.5 * px_per_inch), hint
+                    )
+                    draw_header_and_watermark(False)
+                draw_notes_sides(page_index)
+            new_side("script", page_index)
             any_page_output = True
 
             painter.save()
@@ -5555,7 +5738,6 @@ class MainWindow(QMainWindow):
                 contd_y = content_start - MORE_CONTD_MARGIN_OFFSET_PX * scale
                 painter.drawText(round(contd_x), round(contd_y), f"{more_speakers[page_index - 1]} (CONT'D)")
 
-            shots_on_page = []
             mark_layer = _MarkLayer()
             for shot, lane in shots_with_lanes:
                 segs = []
@@ -5576,9 +5758,21 @@ class MainWindow(QMainWindow):
                     # Nothing of this shot - not even a mid-shot gap between
                     # two segments - actually falls on this page.
                     continue
-                shots_on_page.append((shot, max(segs[visible_indices[0]][0], content_start)))
 
                 x = _shot_line_x(shot, lane, lane_start_x, lane_width, max_lanes, left_margin_px)
+
+                if content_start - 0.5 <= segs[0][0] <= page_content_bottom + 0.5:
+                    # Where a connector line from one of its images ends:
+                    # the shot's line in the margin, or the end of the
+                    # text on its first line, whichever is nearer.
+                    start_position = split_map.clean_to_rendered(sorted(shot.all_ranges())[0][0])
+                    anchor_y = segs[0][0] - page_outer_top
+                    text_end, line_height = _line_end_for_position(doc, start_position)
+                    middle = (anchor_y + line_height / 2) / px_per_inch
+                    shot_anchors[shot.shot_id] = (page_index, [
+                        (x / px_per_inch, anchor_y / px_per_inch),
+                        (text_end / px_per_inch + 0.05, middle),
+                    ])
 
                 shot_ink = QColor("#000000") if black_and_white else QColor(shot.color)
                 overlay_alpha = _overlay_alpha(shot)
@@ -5712,12 +5906,14 @@ class MainWindow(QMainWindow):
                 painter.drawText(round(label_x), round(0.5 * px_per_inch), label)
 
             draw_header_and_watermark(key_on_this_page and self.key_box_position == "bottom_right")
+            draw_images(page_index, "script")
 
-            if back_notes:
-                shots_on_page.sort(key=lambda entry: entry[1])
-                draw_shot_notes_pages(page_index + 1, [entry[0] for entry in shots_on_page])
+            if back_notes and not facing_notes:
+                draw_notes_sides(page_index)
 
         painter.end()
+        self._last_export_sides = sides
+        self._last_export_anchors = shot_anchors
 
         if not any_page_output:
             # QPrinter always emits at least one (blank) page once a

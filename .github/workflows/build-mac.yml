@@ -101,3 +101,58 @@ jobs:
         with:
           name: ScriptLiner-macOS
           path: dist/ScriptLiner.dmg
+
+  # Adds ScriptLiner-Windows.zip to the release the Mac job just created, so
+  # the website's Windows button and the in-app update check both find it.
+  windows:
+    needs: build
+    # Still runs if the Mac job fails, so a missing Mac runner can't block it.
+    if: ${{ !cancelled() }}
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      # No version in the name: download links must not change per release.
+      - name: Build the .exe with PyInstaller
+        run: >
+          pyinstaller main.py --noconfirm --onefile --windowed --name ScriptLiner
+          --icon assets/ScriptLinerLogo_Square.ico
+          --add-data "assets;assets"
+          --add-data "Sample Scripts/ScriptLiner Guide.fadein;Sample Scripts"
+
+      - name: Smoke-test the packaged app's update check
+        run: |
+          $p = Start-Process dist/ScriptLiner.exe -ArgumentList "--check-update" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "update check failed with exit code $($p.ExitCode)" }
+
+      - name: Zip the app
+        run: Compress-Archive -Path dist/ScriptLiner.exe -DestinationPath dist/ScriptLiner-Windows.zip
+
+      # A tag push uploads to its own release. A push to main only fills in the
+      # current version's release if it has no Windows build yet.
+      - name: Add it to the release
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "v" + (python -c "from app.version import APP_VERSION; print(APP_VERSION)")
+          if ($env:GITHUB_REF_TYPE -ne "tag") {
+            $names = gh release view $tag --json assets --jq ".assets[].name"
+            if ($LASTEXITCODE -ne 0 -or $names -contains "ScriptLiner-Windows.zip") {
+              Write-Host "Nothing to add to $tag"
+              exit 0
+            }
+          }
+          gh release upload $tag dist/ScriptLiner-Windows.zip --clobber
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ScriptLiner-Windows
+          path: dist/ScriptLiner-Windows.zip
